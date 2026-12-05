@@ -9,6 +9,7 @@ import type { ReceiptBatch, Resolution } from "../terminal/receipts.js";
 import type { Bill } from "../finance/settlement.js";
 import type { Statement } from "../finance/statements.js";
 import type { GateNote } from "../terminal/gates.js";
+import { acceptJourney } from "./journeyAcceptance.js";
 
 export const dryRate = { base: 1500, perUnit: 180, per100Kg: 75 };
 export const coldRate = { base: 3000, perUnit: 320, per100Kg: 95 };
@@ -103,6 +104,7 @@ export async function acceptance(): Promise<void> {
       重试回执一致: replay.revision === booked.revision,
       交接待办: Object.keys(inspected.state.mailbox).length,
     }, null, 2));
+    await acceptJourney();
   } finally {
     const stopped = once(server, "close");
     server.close();

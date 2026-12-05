@@ -1,6 +1,7 @@
 import { digest } from "../rules.js";
 import { slotLoad } from "../booking/reservations.js";
 import { yardIssues } from "../terminal/yard.js";
+import { parseJourneyNoticeItem } from "../journey/through.js";
 import type { State } from "./state.js";
 
 export interface Issue {
@@ -75,10 +76,17 @@ function verifyFinancials(state: State, record: Report) {
   for (const bill of Object.values(state.ledger.bills)) {
     const credits = Object.values(state.ledger.credits).filter(credit => credit.bill === bill.id);
     const booking = state.bookings[bill.booking];
-    const manifestHash = booking && state.manifests.items[state.manifests.bySlot[booking.slot] ?? ""]?.hash;
-    record("bill", bill.id, checkSeal(bill) && state.ledger.byBooking[bill.booking] === bill.id
-      && manifestHash === bill.manifest && bill.tariff === booking?.quote.book
-      && bill.lines.reduce((value, line) => value + line.cents, 0) === bill.total);
+    const sumOk = bill.lines.reduce((value, line) => value + line.cents, 0) === bill.total;
+    const sealAndLink = checkSeal(bill) && state.ledger.byBooking[bill.booking] === bill.id;
+    if (bill.journey) {
+      // 行程最终账单的各段清单/回执依据由 verifyJourneys 逐段核验；
+      // 部分授权办结时 bill.manifest 取已履约段（可能是第一段），不要求挂在终段运单上。
+      record("bill", bill.id, sealAndLink && sumOk && Boolean(state.journeys[bill.journey]));
+    } else {
+      const manifestHash = booking && state.manifests.items[state.manifests.bySlot[booking.slot] ?? ""]?.hash;
+      record("bill", bill.id, sealAndLink
+        && manifestHash === bill.manifest && bill.tariff === booking?.quote.book && sumOk);
+    }
     record("credit limit", bill.id, credits.reduce((value, item) => value + item.cents, 0) <= bill.total);
     for (const credit of credits) {
       record("credit", credit.id, credit.billHash === bill.hash && checkSeal(credit)
@@ -132,10 +140,81 @@ export function inspectState(state: State): Issue[] {
   verifyReceipts(state, record);
   verifyFinancials(state, record);
   for (const entry of Object.values(state.mailbox)) {
-    const source = entry.topic === "manifest" ? state.manifests.items[entry.item]
-      : entry.topic === "receipt" ? state.receiving.batches[entry.item] : state.statements[entry.item];
+    let source: { hash?: string } | undefined;
+    if (entry.topic === "manifest") {
+      source = state.manifests.items[entry.item];
+    } else if (entry.topic === "receipt") {
+      source = state.receiving.batches[entry.item];
+    } else if (entry.topic === "journey") {
+      const journey = state.journeys[parseJourneyNoticeItem(entry.item)];
+      source = journey && [journey.hash, ...journey.holds.map(hold => hold.hash),
+        ...journey.changes.map(change => change.hash), journey.completion?.hash]
+        .includes(entry.artifact) ? { hash: entry.artifact } : undefined;
+    } else {
+      source = state.statements[entry.item];
+    }
     record("delivery artifact", entry.id, source?.hash === entry.artifact
       && (!entry.ack || (entry.ack.lease === entry.lease?.id && entry.ack.acknowledgedAt < entry.lease.until)));
   }
+  verifyJourneys(state, record);
   return issues;
+}
+
+function verifyJourneys(state: State, record: Report) {
+  for (const journey of Object.values(state.journeys)) {
+    record("journey seal", journey.id, checkSeal(journey));
+    const firstRef = journey.legs[0]!;
+    const secondRef = journey.legs[1]!;
+    const firstBooking = state.bookings[firstRef.booking];
+    const secondBooking = state.bookings[secondRef.booking];
+    record("journey links", journey.id, Boolean(firstBooking && secondBooking)
+      && firstBooking.journey?.id === journey.id && firstBooking.journey.leg === 1
+      && secondBooking.journey?.id === journey.id && secondBooking.journey.leg === 2
+      && firstRef.slot === firstBooking.slot && secondRef.slot === secondBooking.slot
+      && firstRef.destination === secondRef.origin
+      && state.slots[firstRef.slot]?.destination === firstRef.destination
+      && state.slots[secondRef.slot]?.origin === secondRef.origin);
+    record("journey window", journey.id, Number.isSafeInteger(journey.transfer.from)
+      && Number.isSafeInteger(journey.transfer.to) && journey.transfer.from < journey.transfer.to);
+    for (const change of journey.changes) {
+      record("journey change", change.hash, checkSeal(change)
+        && change.leg === 2 && state.slots[change.toSlot]?.origin === secondRef.origin
+        && state.slots[change.toSlot]?.destination === secondRef.destination);
+    }
+    for (const hold of journey.holds) {
+      record("journey hold", hold.hash, checkSeal(hold)
+        && hold.custodian.trim().length > 0 && hold.conditions.trim().length > 0);
+      if (hold.bay) {
+        const bay = state.yard.bays[hold.bay];
+        record("journey hold bay", hold.hash, Boolean(bay)
+          && bay.terminal === firstRef.destination
+          && (journey.kind !== "chilled" || bay.chilled));
+      }
+    }
+    if (journey.completion) {
+      record("journey completion", journey.completion.hash, checkSeal(journey.completion)
+        && journey.state === "completed");
+    }
+    const billKey = state.ledger.byJourney[journey.id];
+    if (billKey) {
+      const bill = state.ledger.bills[billKey];
+      record("journey bill link", journey.id, Boolean(bill) && bill?.journey === journey.id
+        && state.ledger.byBooking[secondRef.booking] === billKey
+        && bill!.booking === secondRef.booking);
+      for (const segment of bill?.segments ?? []) {
+        const legRef = journey.legs[segment.segment - 1]!;
+        const manifest = Object.values(state.manifests.items)
+          .find(item => item.hash === segment.manifest);
+        const legBooking = state.bookings[segment.booking];
+        const segmentLineSum = segment.lines.reduce((value, line) => value + line.cents, 0);
+        const taggedSum = segment.lines
+          .filter(line => line.segment === segment.segment)
+          .reduce((value, line) => value + line.cents, 0);
+        record("journey bill segment", segment.booking + "#" + segment.segment,
+          legRef.booking === segment.booking && Boolean(manifest)
+          && manifest!.hash === segment.manifest && Boolean(legBooking)
+          && segmentLineSum === taggedSum && segment.kg > 0 && segment.units > 0);
+      }
+    }
+  }
 }

@@ -10,6 +10,7 @@ import type { Receiving } from "../terminal/receipts.js";
 import type { Mailbox } from "../delivery/mailbox.js";
 
 import type { Yard } from "../terminal/yard.js";
+import type { Journeys } from "../journey/through.js";
 
 export interface State {
   slots: Slots;
@@ -24,6 +25,7 @@ export interface State {
   statements: Statements;
   mailbox: Mailbox;
   yard: Yard;
+  journeys: Journeys;
 }
 
 export function emptyState(): State {
@@ -36,9 +38,10 @@ export function emptyState(): State {
     refusals: {},
     manifests: { items: {}, bySlot: {} },
     receiving: { batches: {}, byBooking: {}, resolutions: {} },
-    ledger: { bills: {}, byBooking: {}, credits: {} },
+    ledger: { bills: {}, byBooking: {}, byJourney: {}, credits: {} },
     statements: {},
     mailbox: {},
     yard: { bays: {}, placements: {}, byBooking: {} },
+    journeys: {},
   };
 }

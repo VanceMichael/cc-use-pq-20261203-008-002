@@ -6,6 +6,7 @@ import type { Manifests } from "../terminal/manifests.js";
 import type { Refusals } from "../terminal/gates.js";
 import { receiptFor } from "../terminal/receipts.js";
 import type { Receiving } from "../terminal/receipts.js";
+import type { Journeys, Journey } from "../journey/through.js";
 import { allow, available, digest, fields, fingerprint, id, integer, lookup, requireThat,
   scoped, sum, text } from "../rules.js";
 import type { Context, Data } from "../rules.js";
@@ -13,6 +14,19 @@ import type { Context, Data } from "../rules.js";
 export interface Line {
   basis: "basic" | "handling" | "mass" | "denial" | "no-show" | "credit";
   cents: number;
+  /** 联运账单中该行属于哪一段（1=起运→换装，2=换装→终到）。 */
+  segment?: 1 | 2;
+}
+
+export interface BillSegment {
+  segment: 1 | 2;
+  booking: string;
+  slot: string;
+  manifest: string;
+  evidence: string;
+  kg: number;
+  units: number;
+  lines: Line[];
 }
 
 export interface Bill {
@@ -28,6 +42,9 @@ export interface Bill {
   issuedAt: number;
   issuedBy: string;
   hash: string;
+  /** 全程两段联运的最终账单：一张票覆盖各已履约段。 */
+  journey?: string;
+  segments?: BillSegment[];
 }
 
 export interface Credit {
@@ -45,6 +62,7 @@ export interface Credit {
 export interface Ledger {
   bills: Record<string, Bill>;
   byBooking: Record<string, string>;
+  byJourney: Record<string, string>;
   credits: Record<string, Credit>;
 }
 
@@ -70,13 +88,103 @@ function billable(booking: Booking, receiving: Receiving, refusals: Refusals): {
   };
 }
 
+/** 计算一个已完成交接段的出件明细；清单必须存在（该段确实已装车发运）。 */
+function performedSegment(manifests: Manifests, slots: Slots, booking: Booking,
+  receiving: Receiving, segment: 1 | 2): BillSegment {
+  const slot = lookup(slots, booking.slot, "slot");
+  const manifestKey = lookup(manifests.bySlot, slot.id, "segment manifest");
+  const manifest = lookup(manifests.items, manifestKey, "manifest");
+  const receipt = receiptFor(receiving, booking.id);
+  const decision = receiving.resolutions[booking.id];
+  requireThat(receipt.status === "matched" || decision !== undefined,
+    "unresolved-receipt", booking.id);
+  const quantities = decision?.billable ?? receipt.measured;
+  const amounts = charges(quantities, booking.quote.rate);
+  return {
+    segment,
+    booking: booking.id,
+    slot: slot.id,
+    manifest: manifest.hash,
+    evidence: decision?.hash ?? receipt.hash,
+    kg: quantities.kg,
+    units: quantities.units,
+    lines: [
+      { basis: "basic", cents: amounts.basic, segment },
+      { basis: "handling", cents: amounts.handling, segment },
+      { basis: "mass", cents: amounts.mass, segment },
+    ],
+  };
+}
+
+/**
+ * 全程联运最终账单：仅当末站收货结清，或经授权办结（部分中止）时才可生成。
+ * 授权办结只对实际已完成交接的段计费；未走的段不产生费用，依据留在行程记录里。
+ */
+export function generateJourneyBill(ledger: Ledger, journeys: Journeys, bookings: Bookings,
+  slots: Slots, manifests: Manifests, receiving: Receiving, input: Data, ctx: Context): Bill {
+  allow(ctx.actor, "finance");
+  fields(input, ["id", "booking", "revision"]);
+  const key = id(input.id, "bill");
+  available(ledger.bills, key, "bill");
+  const journeyId = id(input.booking, "journey");
+  const journey: Journey = lookup(journeys, journeyId, "journey");
+  available(ledger.byJourney, journey.id, "journey bill");
+  requireThat(journey.revision === integer(input.revision, "journey revision"),
+    "stale-journey", journey.id);
+
+  const finalRef = journey.legs[1]!;
+  const finalBooking = lookup(bookings, finalRef.booking, "final leg booking");
+  const finalLink = receiving.byBooking[finalBooking.id];
+  const finalRow = finalLink && receiving.batches[finalLink.batch]?.rows[finalLink.index];
+  const finalSettled = finalBooking.state === "received" && Boolean(finalRow)
+    && (finalRow!.status === "matched" || receiving.resolutions[finalBooking.id] !== undefined);
+  requireThat(finalSettled || journey.completion !== undefined, "not-billable", journey.id);
+
+  const segments: BillSegment[] = [];
+  for (const ref of journey.legs) {
+    const legBooking = lookup(bookings, ref.booking, "leg booking");
+    if (!manifests.bySlot[ref.slot]) continue;
+    const link = receiving.byBooking[legBooking.id];
+    const row = link && receiving.batches[link.batch]?.rows[link.index];
+    const settled = Boolean(row) && (row!.status === "matched"
+      || receiving.resolutions[legBooking.id] !== undefined);
+    if (!settled) {
+      // 正常末站收货路径下两段都应结清；授权部分办结时未完成段直接不计。
+      requireThat(journey.completion !== undefined, "unresolved-receipt", legBooking.id);
+      continue;
+    }
+    segments.push(performedSegment(manifests, slots, legBooking, receiving, ref.segment));
+  }
+  requireThat(segments.length > 0, "not-billable", journey.id);
+  const finalSegment = segments.find(item => item.segment === 2) ?? segments.at(-1)!;
+  const lines = segments.flatMap(segment => segment.lines);
+  const body = {
+    id: key, journey: journey.id, booking: finalRef.booking, carrier: journey.carrier,
+    tariff: finalBooking.quote.book, currency: "CNY" as const,
+    manifest: finalSegment.manifest, evidence: finalSegment.evidence,
+    segments, lines, total: sum(lines.map(line => line.cents)),
+    issuedAt: ctx.now, issuedBy: ctx.actor.name,
+  };
+  const bill = { ...body, hash: digest(body) };
+  ledger.bills[key] = bill;
+  ledger.byBooking[finalRef.booking] = key;
+  ledger.byJourney[journey.id] = key;
+  return bill;
+}
+
 export function generateBill(ledger: Ledger, slots: Slots, bookings: Bookings, manifests: Manifests,
-  receiving: Receiving, refusals: Refusals, input: Data, ctx: Context) {
+  receiving: Receiving, refusals: Refusals, journeys: Journeys, input: Data, ctx: Context) {
   allow(ctx.actor, "finance");
   fields(input, ["id", "booking", "revision"]);
   const key = id(input.id);
   available(ledger.bills, key, "bill");
-  const booking = lookup(bookings, id(input.booking, "booking"), "booking");
+  const requested = id(input.booking, "booking");
+  if (Object.hasOwn(journeys, requested)) {
+    return generateJourneyBill(ledger, journeys, bookings, slots, manifests, receiving, input, ctx);
+  }
+  const booking = lookup(bookings, requested, "booking");
+  // 联运票只能对行程开一张最终账单，禁止把某一段的到站当成整票送达单独出账。
+  requireThat(!booking.journey, "journey-bill-only", booking.id);
   available(ledger.byBooking, booking.id, "booking bill");
   requireThat(booking.revision === integer(input.revision, "booking revision"), "stale-booking", booking.id);
   const manifest = manifestForBooking(manifests, slots, booking);

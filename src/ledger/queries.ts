@@ -9,6 +9,8 @@ import { bayStatus } from "../terminal/yard.js";
 import { board, billOutstanding } from "./handover.js";
 import { reviewDeparture } from "../terminal/readiness.js";
 import { portfolio } from "../finance/exceptions.js";
+import { estimateJourney, journeyPhase, normalizeJourneyInput, parseJourneyNoticeItem } from "../journey/through.js";
+import type { Journey, JourneyLegRef } from "../journey/through.js";
 import type { State } from "./state.js";
 
 function checkReference(state: State, data: Data, ctx: Context) {
@@ -35,6 +37,60 @@ function checkReference(state: State, data: Data, ctx: Context) {
     refusal: state.refusals[booking.id],
     bill: state.ledger.byBooking[booking.id],
     manifest: state.manifests.bySlot[slot.id],
+    journey: booking.journey ? state.journeys[booking.journey.id] : undefined,
+  };
+}
+
+function legView(state: State, ref: JourneyLegRef) {
+  const booking = lookup(state.bookings, ref.booking, "leg booking");
+  const slot = lookup(state.slots, ref.slot, "slot");
+  const manifestKey = state.manifests.bySlot[ref.slot];
+  const manifest = manifestKey ? state.manifests.items[manifestKey] : undefined;
+  const link = state.receiving.byBooking[ref.booking];
+  const receipt = link ? state.receiving.batches[link.batch]?.rows[link.index] : undefined;
+  const resolution = state.receiving.resolutions[ref.booking];
+  const noteKey = state.gates.byBooking[ref.booking];
+  const measurement = noteKey ? state.gates.notes[noteKey] : undefined;
+  const inspectionKey = state.decisions.byBooking[ref.booking];
+  const inspection = inspectionKey ? state.decisions.records[inspectionKey] : undefined;
+  const placementKey = state.yard.byBooking[ref.booking];
+  const placement = placementKey ? state.yard.placements[placementKey] : undefined;
+  return {
+    segment: ref.segment,
+    booking,
+    slot: { id: slot.id, origin: slot.origin, destination: slot.destination,
+      opens: slot.opens, cutoff: slot.cutoff, departs: slot.departs, state: slot.state },
+    manifest: manifest ? { id: manifest.id, hash: manifest.hash, issuedAt: manifest.issuedAt,
+      origin: manifest.origin, destination: manifest.destination, rows: manifest.rows.map(row => row.booking) } : undefined,
+    measurement: measurement ? { hash: measurement.hash, load: measurement.load, seal: measurement.seal, at: measurement.at } : undefined,
+    inspection: inspection ? { hash: inspection.hash, result: inspection.result } : undefined,
+    placement: placement && !placement.removed ? { id: placement.id, bay: placement.bay, hash: placement.hash } : undefined,
+    receipt: receipt ? { hash: receipt.hash, status: receipt.status, measured: receipt.measured,
+      seal: receipt.seal, at: receipt.at, terminal: manifest?.destination } : undefined,
+    resolution: resolution ? { hash: resolution.hash, billable: resolution.billable } : undefined,
+    /** 本段交给谁：本版清单的到达站与接收批次。 */
+    handedTo: manifest ? { terminal: manifest.destination, manifest: manifest.id,
+      receiptBatch: link?.batch } : undefined,
+  };
+}
+
+function journeyTrace(state: State, data: Data, ctx: Context) {
+  allow(ctx.actor, "carrier", "planner", "finance", "gate", "clerk", "receiver");
+  fields(data, ["id"]);
+  const journey: Journey = lookup(state.journeys, id(data.id), "journey");
+  if (ctx.actor.role === "carrier") {
+    scoped(ctx.actor, journey.carrier);
+  }
+  if (ctx.actor.role === "gate" || ctx.actor.role === "clerk" || ctx.actor.role === "receiver") {
+    const terminals = new Set(journey.legs.flatMap(leg => [leg.origin, leg.destination]));
+    requireThat(terminals.has(ctx.actor.scope), "forbidden-scope", journey.id, 403);
+  }
+  const billKey = state.ledger.byJourney[journey.id];
+  return {
+    journey,
+    phase: journeyPhase(state, journey),
+    legs: journey.legs.map(ref => legView(state, ref)),
+    bill: billKey ? state.ledger.bills[billKey] : undefined,
   };
 }
 
@@ -74,6 +130,10 @@ function deliveryArtifact(state: State, data: Data, ctx: Context): unknown {
   if (entry.topic === "receipt") {
     return lookup(state.receiving.batches, entry.item, "receipt artifact");
   }
+  if (entry.topic === "journey") {
+    const journey = lookup(state.journeys, parseJourneyNoticeItem(entry.item), "journey artifact");
+    return { journey, notice: entry.item, artifact: entry.artifact };
+  }
   return lookup(state.statements, entry.item, "statement artifact");
 }
 
@@ -93,6 +153,20 @@ export function readModel(state: State, command: string, data: Data, ctx: Contex
       return slotStatus(state, data, ctx);
     case "booking.estimate":
       return estimate(state.bookings, state.slots, state.prices, data, ctx);
+    case "journey.estimate":
+      return estimateJourney(state.bookings, state.slots, state.prices, data, ctx);
+    case "transfer.estimate":
+    case "itinerary.estimate": {
+      const normalized = normalizeJourneyInput(data);
+      return estimateJourney(state.bookings, state.slots, state.prices,
+        { kind: normalized.kind, first: normalized.first, second: normalized.second,
+          transfer: normalized.transfer }, ctx);
+    }
+    case "journey.trace":
+      return journeyTrace(state, data, ctx);
+    case "transfer.trace":
+    case "itinerary.trace":
+      return journeyTrace(state, normalizeJourneyInput(data), ctx);
     case "booking.trace":
       return checkReference(state, data, ctx);
     case "manifest.status":
@@ -101,7 +175,7 @@ export function readModel(state: State, command: string, data: Data, ctx: Contex
       fields(data, ["id"]);
       return viewBill(state.ledger, id(data.id), ctx);
     case "statement.preview":
-      return statementRows(state.ledger, state.manifests, state.bookings, data, ctx);
+      return statementRows(state.ledger, state.manifests, state.bookings, state.journeys, data, ctx);
     case "statement.get":
       return readStatement(state.statements, data, ctx);
     case "delivery.pending":

@@ -32,6 +32,8 @@ function bookingRow(booking: Booking, state: State) {
     receipt: receipt?.batch,
     acceptedDifference: acceptance?.hash,
     bill,
+    journey: booking.journey?.id,
+    leg: booking.journey?.leg,
   };
 }
 
@@ -54,6 +56,7 @@ export function board(state: State, input: Data, ctx: Context) {
     missingReceipt: [],
     needRuling: [],
     needBill: [],
+    journeyHold: [],
   };
   for (const booking of selected) {
     const receipt = state.receiving.byBooking[booking.id];
@@ -69,9 +72,19 @@ export function board(state: State, input: Data, ctx: Context) {
     if (booking.state === "departed") {
       (receipt ? actions.needRuling : actions.missingReceipt)!.push(booking.id);
     }
-    if (["received", "denied", "no-show"].includes(booking.state) && slot.state === "closed"
+    // 联运票的最终账单按行程统一出具，本段到站不等于整票可出账。
+    if (!booking.journey && ["received", "denied", "no-show"].includes(booking.state) && slot.state === "closed"
       && !state.ledger.byBooking[booking.id]) {
       actions.needBill!.push(booking.id);
+    }
+  }
+  // 本辖换装上的中止保管：无法保留既有衔接的行程需场站继续处置。
+  for (const journey of Object.values(state.journeys)) {
+    const transferTerminal = journey.legs[0]!.destination;
+    const onThisSlot = transferTerminal === slot.origin || transferTerminal === slot.destination
+      || journey.legs[1]!.origin === slot.origin;
+    if (onThisSlot && journey.state === "suspended") {
+      actions.journeyHold!.push(journey.id);
     }
   }
   const manifestKey = state.manifests.bySlot[slot.id];

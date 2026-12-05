@@ -15,17 +15,30 @@ export function portfolio(state: State, input: Data, ctx: Context) {
   const selected = Object.values(state.bookings)
     .filter(booking => booking.carrier === carrier)
     .sort((a, b) => a.id < b.id ? -1 : a.id === b.id ? 0 : 1);
-  const rows = selected.map(booking => {
+  interface PortfolioRow {
+    id: string;
+    journey?: string;
+    status: string;
+    projected?: number;
+    actual?: number;
+    due?: number;
+    statement?: string;
+  }
+  const rows: PortfolioRow[] = selected.flatMap(booking => {
+    // 全程联运的两段运单只在终到段（第二段）上呈现一张行程账单。
+    if (booking.journey && booking.journey.leg === 1) {
+      return [];
+    }
     const manifestKey = state.manifests.bySlot[booking.slot];
     const billKey = state.ledger.byBooking[booking.id];
     if (billKey) {
       const bill = lookup(state.ledger.bills, billKey, "bill");
       const final = Object.values(state.statements).find(item => item.items.some(row => row.bill === bill.id));
-      return { id: booking.id, status: final ? "stated" : "invoiced",
-        projected: booking.quote.projected, actual: bill.total, due: due(state.ledger, bill), statement: final?.id };
+      return [{ id: booking.id, journey: booking.journey?.id, status: final ? "stated" : "invoiced",
+        projected: booking.quote.projected, actual: bill.total, due: due(state.ledger, bill), statement: final?.id }];
     }
     if (booking.state === "cancelled") {
-      return { id: booking.id, status: "cancelled" };
+      return [{ id: booking.id, journey: booking.journey?.id, status: "cancelled" }];
     }
     const receipt = state.receiving.byBooking[booking.id];
     let status = "pre-departure";
@@ -36,7 +49,7 @@ export function portfolio(state: State, input: Data, ctx: Context) {
         status = "awaiting-bill";
       }
     }
-    return { id: booking.id, status, projected: booking.quote.projected };
+    return [{ id: booking.id, journey: booking.journey?.id, status, projected: booking.quote.projected }];
   });
   const allRemaining = rows.filter(row => row.id > after);
   const page = allRemaining.slice(0, limit);

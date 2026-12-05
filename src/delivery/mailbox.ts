@@ -2,7 +2,7 @@ import { allow, available, digest, fields, fingerprint, id, integer, lookup,
   requireThat, scoped, text } from "../rules.js";
 import type { Context, Data } from "../rules.js";
 
-export type Topic = "manifest" | "receipt" | "statement";
+export type Topic = "manifest" | "receipt" | "statement" | "journey";
 export interface Lease {
   id: string;
   operator: string;

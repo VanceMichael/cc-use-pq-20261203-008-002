@@ -4,6 +4,7 @@ import type { Ledger } from "./settlement.js";
 import { due } from "./settlement.js";
 import { allow, available, digest, fields, id, integer, lookup, requireThat, scoped, sum } from "../rules.js";
 import type { Context, Data } from "../rules.js";
+import type { Journeys } from "../journey/through.js";
 
 export interface StatementLine {
   bill: string;
@@ -43,17 +44,35 @@ function candidates(ledger: Ledger, carrier: string, scoped: ReadonlySet<string>
   });
 }
 
-export function statementRows(ledger: Ledger, manifests: Manifests, bookings: Bookings, input: Data, ctx: Context) {
+/** 联运两段清单归入同一张行程最终账单（挂在第二段终到运单上）。 */
+function statementBookingKey(bookings: Bookings, journeys: Journeys, bookingId: string): string {
+  const booking = bookings[bookingId];
+  if (booking?.journey) {
+    const journey = journeys[booking.journey.id];
+    if (journey) return journey.legs[1]!.booking;
+  }
+  return bookingId;
+}
+
+export function statementRows(ledger: Ledger, manifests: Manifests, bookings: Bookings,
+  journeys: Journeys, input: Data, ctx: Context) {
   allow(ctx.actor, "finance");
   fields(input, ["carrier", "from", "to"]);
   const carrier = id(input.carrier, "carrier");
   const from = integer(input.from, "statement start", 0, ctx.now);
   const to = integer(input.to, "statement end", from + 1, ctx.now);
   const scope = Object.values(manifests.items).filter(item => item.issuedAt >= from && item.issuedAt < to);
-  const eligible = scope.flatMap(item => [
-    ...item.rows.map(row => row.booking),
-    ...item.omissions.filter(row => row.outcome !== "cancelled").map(row => row.booking),
-  ]).filter(key => bookings[key]?.carrier === carrier).sort();
+  const eligibleSet = new Set<string>();
+  for (const item of scope) {
+    const keys = [
+      ...item.rows.map(row => row.booking),
+      ...item.omissions.filter(row => row.outcome !== "cancelled").map(row => row.booking),
+    ];
+    for (const key of keys) {
+      eligibleSet.add(statementBookingKey(bookings, journeys, key));
+    }
+  }
+  const eligible = [...eligibleSet].filter(key => bookings[key]?.carrier === carrier).sort();
   const unbilled = eligible.filter(key => !ledger.byBooking[key]);
   const items = candidates(ledger, carrier, new Set(eligible));
   const amount = sum(items.map(item => item.due));
@@ -62,12 +81,12 @@ export function statementRows(ledger: Ledger, manifests: Manifests, bookings: Bo
 }
 
 export function issueStatement(statements: Statements, ledger: Ledger, manifests: Manifests, bookings: Bookings,
-  input: Data, ctx: Context): Statement {
+  journeys: Journeys, input: Data, ctx: Context): Statement {
   allow(ctx.actor, "finance");
   fields(input, ["id", "carrier", "from", "to", "token"]);
   const key = id(input.id);
   available(statements, key, "statement");
-  const preview = statementRows(ledger, manifests, bookings,
+  const preview = statementRows(ledger, manifests, bookings, journeys,
     { carrier: input.carrier, from: input.from, to: input.to }, ctx);
   requireThat(input.token === preview.token, "statement-preview-stale", key);
   requireThat(preview.unbilled.length === 0, "unbilled-bookings", preview.unbilled.join(","));

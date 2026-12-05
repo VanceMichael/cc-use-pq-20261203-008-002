@@ -9,10 +9,24 @@ import { issueManifest } from "../terminal/manifests.js";
 import { recordReceipt, resolveReceipt } from "../terminal/receipts.js";
 import { acknowledge, claim, delay, enqueue } from "../delivery/mailbox.js";
 import { reviewDeparture } from "../terminal/readiness.js";
+import { assertSecondLegReleased, completeJourney, placeTransferHold,
+  rebookSecondLeg, registerJourney, carrierNoticeItem, stationNoticeItem,
+  normalizeJourneyInput } from "../journey/through.js";
 import { id, requireThat } from "../rules.js";
 import type { Context, Data } from "../rules.js";
 import { clearBay, loadTrain, place, preventStagedChange, registerBay } from "../terminal/yard.js";
 import type { State } from "./state.js";
+
+function holdJourneyCommand(state: State, input: Data, ctx: Context) {
+  const hold = placeTransferHold(state.journeys, state.bookings, state.receiving, state.yard,
+    input, ctx);
+  const journey = state.journeys[id(input.id)]!;
+  // 把继续运输条件与保管方同时通知换装场站和承运人（各自投递箱受众）。
+  enqueue(state.mailbox, "journey", stationNoticeItem(journey.id), journey.legs[0]!.destination,
+    hold.hash, ctx);
+  enqueue(state.mailbox, "journey", carrierNoticeItem(journey.id), journey.carrier, hold.hash, ctx);
+  return hold;
+}
 
 export function apply(state: State, command: string, input: Data, ctx: Context): unknown {
   switch (command) {
@@ -33,6 +47,28 @@ export function apply(state: State, command: string, input: Data, ctx: Context):
       return move(state.bookings, state.slots, input, ctx);
     case "booking.cancel":
       return cancel(state.bookings, state.slots, input, ctx);
+    case "journey.reserve":
+    case "journey.register":
+    case "transfer.reserve":
+    case "transfer.register":
+    case "itinerary.reserve":
+      return registerJourney(state.journeys, state.bookings, state.slots, state.prices,
+        command === "journey.reserve" ? input : normalizeJourneyInput(input), ctx);
+    case "journey.rebook":
+    case "journey.change":
+    case "transfer.rebook":
+      return rebookSecondLeg(state.journeys, state.bookings, state.slots,
+        command === "journey.rebook" ? input : normalizeJourneyInput(input), ctx);
+    case "journey.hold":
+    case "journey.suspend":
+    case "transfer.hold":
+      return holdJourneyCommand(state,
+        command === "journey.hold" ? input : normalizeJourneyInput(input), ctx);
+    case "journey.complete":
+    case "journey.close":
+    case "transfer.complete":
+      return completeJourney(state.journeys, state,
+        command === "journey.complete" ? input : normalizeJourneyInput(input), ctx);
     case "yard.open":
       return registerBay(state.yard, input, ctx);
     case "yard.place":
@@ -49,6 +85,8 @@ export function apply(state: State, command: string, input: Data, ctx: Context):
       return inspect(state.decisions, state.gates, state.bookings, state.slots, input, ctx);
     case "manifest.issue": {
       const { token, ...payload } = input;
+      // 联运第二段发车前，第一段在换装站的交接必须已结清差异。
+      assertSecondLegReleased(state, id(payload.slot));
       if (token !== undefined) {
         const preview = reviewDeparture(state, {slot: input.slot}, ctx);
         requireThat(token === preview.token, "departure-preview-stale", preview.slot);
@@ -69,11 +107,12 @@ export function apply(state: State, command: string, input: Data, ctx: Context):
       return resolveReceipt(state.receiving, state.manifests, state.bookings, input, ctx);
     case "bill.issue":
       return generateBill(state.ledger, state.slots, state.bookings, state.manifests, state.receiving,
-        state.refusals, input, ctx);
+        state.refusals, state.journeys, input, ctx);
     case "bill.credit":
       return issueCredit(state.ledger, input, ctx);
     case "statement.issue": {
-      const statement = issueStatement(state.statements, state.ledger, state.manifests, state.bookings, input, ctx);
+      const statement = issueStatement(state.statements, state.ledger, state.manifests, state.bookings,
+        state.journeys, input, ctx);
       enqueue(state.mailbox, "statement", statement.id, statement.carrier, statement.hash, ctx);
       return statement;
     }

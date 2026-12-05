@@ -30,6 +30,8 @@ export interface Booking {
   createdAt: number;
   revision: number;
   history: Transfer[];
+  /** 属于全程两段联运时，指向行程与本段序号（1=起运→换装，2=换装→终到）。 */
+  journey?: { id: string; leg: 1 | 2 };
 }
 
 export type Bookings = Record<string, Booking>;
